@@ -104,6 +104,11 @@ function reaperStatusBadge(status) {
   return React.createElement('span', { className: 'badge ' + (REAPER_BADGES[status] || 'bg-secondary') }, REAPER_LABELS[status] || status);
 }
 
+// the tenant of the route is not given the app it names: the reaper ignores the route
+function reaperNotAllowed() {
+  return React.createElement('span', { className: 'badge bg-danger', title: "the tenant of this route is not given this app, see the 'tenants' setting of the extension" }, 'Not allowed');
+}
+
 function reaperNotices(overview) {
   const h = React.createElement;
   if (!overview) return null;
@@ -150,7 +155,8 @@ class CleverCloudReaperRoutesPage extends Component {
       filterId: 'status_label',
       style: { width: 140 },
       content: (item) => item.status_label,
-      wrappedCell: (value, item) => (item.reaper.enabled ? reaperStatusBadge(item.state && item.state.status) : '-'),
+      wrappedCell: (value, item) =>
+        !item.reaper.enabled ? '-' : item.reaper.allowed === false ? reaperNotAllowed() : reaperStatusBadge(item.state && item.state.status),
     },
     {
       title: 'Last access',
@@ -273,8 +279,9 @@ class CleverCloudReaperRoutesPage extends Component {
         formSchema: {},
         formFlow: [],
         export: false,
+        // only the super admins can change it
         injectTopBar: () =>
-          h('button', {
+          this.state.overview && this.state.overview.super_admin === false ? null : h('button', {
             type: 'button',
             className: 'btn btn-sm ' + (killSwitch ? 'btn-warning' : 'btn-secondary'),
             style: { marginLeft: 10 },
@@ -575,7 +582,10 @@ class CleverCloudReaperRoutePage extends Component {
         ? h('span', { className: 'badge bg-success' }, 'Enabled')
         : h('span', { className: 'badge bg-secondary' }, row.reaper.installed ? 'Disabled' : 'Not installed')),
       status: field('Status', [
-        h('span', { key: 's' }, status ? reaperStatusBadge(status) : '-'),
+        h('span', { key: 's' }, row.reaper.allowed === false ? reaperNotAllowed() : status ? reaperStatusBadge(status) : '-'),
+        row.reaper.allowed === false
+          ? h('span', { key: 'a', style: { opacity: 0.8 } }, 'the tenant of this route is not given this app: a super admin can add it to the tenants setting of the extension')
+          : null,
         status && (state.error_cause || state.cause) ? h('span', { key: 'c', style: { opacity: 0.8 } }, state.error_cause || state.cause) : null,
       ]),
       app: field('Clever Cloud app', row.reaper.app_id

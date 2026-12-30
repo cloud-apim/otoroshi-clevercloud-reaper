@@ -199,31 +199,45 @@ class ReaperSavings(env: Env, conf: ReaperConfiguration, api: CleverCloudApi, st
 
   /** The savings of the whole install: the stored counters, plus the sleeps still running. */
   def globalReport(): Future[JsValue] = {
-    val now     = System.currentTimeMillis()
-    val today   = Savings.today(now, zone)
+    val now   = System.currentTimeMillis()
+    val today = Savings.today(now, zone)
     // the days of the last twelve months, from the first of the month
-    val first   = YearMonth.from(today).minusMonths(11).atDay(1)
-    val dates   = Iterator.iterate(first)(_.plusDays(1)).takeWhile(!_.isAfter(today)).map(_.toString).toSeq
-    val live    = running()
-    val liveDays = live.map { case (s, c) => runningDays(s, c, now) }.foldLeft(Map.empty[String, Long])(Savings.merge)
+    val first = YearMonth.from(today).minusMonths(11).atDay(1)
+    val dates = Iterator.iterate(first)(_.plusDays(1)).takeWhile(!_.isAfter(today)).map(_.toString).toSeq
     for {
       stored <- store.savedDays(dates)
       total  <- store.savedTotal()
-    } yield {
-      val days   = Savings.merge(stored, liveDays)
-      val months = (11 to 0 by -1).map { n =>
-        val month = YearMonth.from(today).minusMonths(n.toLong).toString
-        Json.obj("month" -> month, "saved" -> Savings.fromMicros(Savings.sumWhere(days)(_.startsWith(month))))
-      }
-      Json.obj(
-        "enabled"             -> enabled,
-        "currency"            -> settings.currency,
-        "total"               -> Savings.fromMicros(total + liveDays.values.sum),
-        "asleep"              -> live.size,
-        "saving_per_hour"     -> Savings.fromMicros(live.map(_._2.hourlyMinMicros).sum),
-        "last_12_months"      -> JsArray(months),
-        "apps_with_cost"      -> memory.allCosts().size
-      ) ++ Savings.summary(days, today)
+    } yield report(stored, total, running(), memory.allCosts().size, now)
+  }
+
+  /** The same report for some apps, from what each of them saved. */
+  def reportOf(appIds: Set[String]): JsValue = {
+    val saved = appIds.toSeq.flatMap(memory.savings).filter(_.currency == settings.currency)
+    report(
+      stored = saved.map(_.days).foldLeft(Map.empty[String, Long])(Savings.merge),
+      total = saved.map(_.totalMicros).sum,
+      live = running().filter { case (state, _) => appIds.contains(state.appId) },
+      withCost = appIds.count(id => memory.cost(id).isDefined),
+      now = System.currentTimeMillis()
+    )
+  }
+
+  private def report(stored: Map[String, Long], total: Long, live: Seq[(AppState, AppCost)], withCost: Int, now: Long): JsValue = {
+    val today    = Savings.today(now, zone)
+    val liveDays = live.map { case (s, c) => runningDays(s, c, now) }.foldLeft(Map.empty[String, Long])(Savings.merge)
+    val days     = Savings.merge(stored, liveDays)
+    val months   = (11 to 0 by -1).map { n =>
+      val month = YearMonth.from(today).minusMonths(n.toLong).toString
+      Json.obj("month" -> month, "saved" -> Savings.fromMicros(Savings.sumWhere(days)(_.startsWith(month))))
     }
+    Json.obj(
+      "enabled"         -> enabled,
+      "currency"        -> settings.currency,
+      "total"           -> Savings.fromMicros(total + liveDays.values.sum),
+      "asleep"          -> live.size,
+      "saving_per_hour" -> Savings.fromMicros(live.map(_._2.hourlyMinMicros).sum),
+      "last_12_months"  -> JsArray(months),
+      "apps_with_cost"  -> withCost
+    ) ++ Savings.summary(days, today)
   }
 }

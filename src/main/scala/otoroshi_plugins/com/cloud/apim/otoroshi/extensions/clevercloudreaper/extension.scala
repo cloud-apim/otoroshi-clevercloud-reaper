@@ -5,8 +5,9 @@ import org.apache.pekko.actor.Cancellable
 import org.apache.pekko.stream.Materializer
 import org.apache.pekko.stream.scaladsl.{Source, StreamConverters}
 import org.apache.pekko.util.ByteString
+import org.joda.time.DateTime
 import otoroshi.env.Env
-import otoroshi.models.{BackOfficeUser, EntityLocationSupport}
+import otoroshi.models.EntityLocationSupport
 import otoroshi.next.extensions.*
 import otoroshi.next.models.{NgPluginInstance, NgPluginInstanceConfig, NgRoute}
 import otoroshi.utils.syntax.implicits.*
@@ -61,6 +62,9 @@ class CleverCloudReaperExtension(val env: Env) extends AdminExtension {
   private given Env                  = env
 
   private def isWorker: Boolean = env.clusterConfig.mode.isWorker
+
+  // what a worker says when it asks for a wake up because of a request
+  private val trafficSource = "traffic"
 
   override def start(): Unit = {
     logger.info("the 'Cloud APIM - Clever Cloud Reaper' extension is enabled !")
@@ -138,7 +142,7 @@ class CleverCloudReaperExtension(val env: Env) extends AdminExtension {
     }
     if (due) {
       val asked =
-        if (isWorker) LeaderClient.call(env, "POST", s"$apiPath/apps/$appId/_wake").map(_.left.map(e => new RuntimeException(e)))
+        if (isWorker) LeaderClient.call(env, "POST", s"$apiPath/apps/$appId/_wake?source=$trafficSource").map(_.left.map(e => new RuntimeException(e)))
         else engine.wake(appId).map(Right(_))
       asked
         .map {
@@ -187,6 +191,7 @@ class CleverCloudReaperExtension(val env: Env) extends AdminExtension {
             })
             .map { perOwner =>
               val apps = perOwner.flatten.sortBy(a => (a.ownerName.getOrElse(a.ownerId), a.name.toLowerCase))
+              engine.learnOwners(apps)
               cleverAppsCache.set((System.currentTimeMillis(), apps))
               Right(apps)
             }
@@ -199,38 +204,75 @@ class CleverCloudReaperExtension(val env: Env) extends AdminExtension {
   def detectApp(route: NgRoute): Option[String] =
     CleverAppIds.fromRoute(route).orElse(CleverAppIds.fromVhosts(route, cachedVhosts))
 
-  // admin api: the cluster plumbing, and the same actions as the ui for automation
+  // admin api: the cluster plumbing, and the same actions as the ui for automation. the rights are the ones of the
+  // apikey, or of the user it calls for
+
+  private type ApiRoute     = AdminExtensionAdminApiRoute
+  private type ConsoleRoute = AdminExtensionBackofficeAuthRoute
+  private type Body         = Option[Source[ByteString, ?]]
+
+  private def apiRoute(method: String, path: String, wantsBody: Boolean = false)(
+      handle: (AdminExtensionRouterContext[ApiRoute], Caller, Body) => Future[Result]
+  ): ApiRoute =
+    AdminExtensionAdminApiRoute(
+      method,
+      s"$apiPath$path",
+      wantsBody = wantsBody,
+      (ctx, req, key, body) => Caller.api(key, req).map(caller => handle(ctx, caller, body)).getOrElse(forbidden)
+    )
 
   override def adminApiRoutes(): Seq[AdminExtensionAdminApiRoute] = Seq(
-    AdminExtensionAdminApiRoute("PUT", s"$apiPath/cluster/access", wantsBody = true, (_, _, _, body) => handleAccessPush(body)),
-    AdminExtensionAdminApiRoute("GET", s"$apiPath/apps", wantsBody = false, (_, _, _, _) => handleApps(_ => true)),
-    AdminExtensionAdminApiRoute("GET", s"$apiPath/apps/:appId", wantsBody = false, (ctx, _, _, _) => handleApp(ctx.named("appId"))),
-    AdminExtensionAdminApiRoute("GET", s"$apiPath/apps/:appId/history", wantsBody = false, (ctx, req, _, _) => handleHistory(ctx.named("appId"), req)),
-    AdminExtensionAdminApiRoute("GET", s"$apiPath/apps/:appId/savings", wantsBody = false, (ctx, _, _, _) => handleAppSavings(ctx.named("appId"))),
-    AdminExtensionAdminApiRoute("GET", s"$apiPath/savings", wantsBody = false, (_, _, _, _) => handleSavings()),
-    AdminExtensionAdminApiRoute("POST", s"$apiPath/apps/:appId/_wake", wantsBody = false, (ctx, _, _, _) => handleWake(ctx.named("appId"))),
-    AdminExtensionAdminApiRoute("POST", s"$apiPath/apps/:appId/_reap", wantsBody = false, (ctx, _, key, _) => handleReap(ctx.named("appId"), s"apikey ${key.clientName}")),
-    AdminExtensionAdminApiRoute("POST", s"$apiPath/apps/:appId/_reset", wantsBody = false, (ctx, _, key, _) => handleReset(ctx.named("appId"), s"apikey ${key.clientName}"))
+    apiRoute("PUT", "/cluster/access", wantsBody = true)((_, caller, body) => withSuperAdmin(caller)(handleAccessPush(body))),
+    apiRoute("GET", "/apps")((_, caller, _) => handleApps(caller)),
+    apiRoute("GET", "/apps/:appId")((ctx, caller, _) => withAppRights(caller, ctx.named("appId"), write = false)(handleApp)),
+    apiRoute("GET", "/apps/:appId/history")((ctx, caller, _) =>
+      withAppRights(caller, ctx.named("appId"), write = false)(id => handleHistory(id, caller.request))
+    ),
+    apiRoute("GET", "/apps/:appId/savings")((ctx, caller, _) => withAppRights(caller, ctx.named("appId"), write = false)(handleAppSavings)),
+    apiRoute("GET", "/savings")((_, caller, _) => handleSavings(caller)),
+    apiRoute("POST", "/apps/:appId/_wake")((ctx, caller, _) => withAppRights(caller, ctx.named("appId"), write = true)(handleWake(_, caller))),
+    apiRoute("POST", "/apps/:appId/_reap")((ctx, caller, _) => withAppRights(caller, ctx.named("appId"), write = true)(handleReap(_, caller))),
+    apiRoute("POST", "/apps/:appId/_reset")((ctx, caller, _) => withAppRights(caller, ctx.named("appId"), write = true)(handleReset(_, caller)))
   )
 
   // backoffice: what the ui page calls
 
+  private def consoleRoute(method: String, path: String, wantsBody: Boolean = false)(
+      handle: (AdminExtensionRouterContext[ConsoleRoute], Caller, Body) => Future[Result]
+  ): ConsoleRoute =
+    AdminExtensionBackofficeAuthRoute(
+      method,
+      s"$boPath$path",
+      wantsBody = wantsBody,
+      (ctx, req, user, body) =>
+        user match {
+          case None                                       => Results.Unauthorized(Json.obj("error" -> "not logged in")).vfuture
+          // the admin api refuses the changes in this mode, the console does too
+          case Some(_) if method != "GET" && apiReadOnly  => Results.Forbidden(Json.obj("error" -> "the admin api is read only")).vfuture
+          case Some(u)                                    => handle(ctx, Caller.console(u, req), body)
+        }
+    )
+
+  private def apiReadOnly: Boolean = env.datastores.globalConfigDataStore.latest().apiReadOnly
+
   override def backofficeAuthRoutes(): Seq[AdminExtensionBackofficeAuthRoute] = Seq(
-    AdminExtensionBackofficeAuthRoute("GET", s"$boPath/overview", wantsBody = false, (_, _, user, _) => withUser(user)(_ => handleOverview())),
-    AdminExtensionBackofficeAuthRoute("GET", s"$boPath/routes", wantsBody = false, (_, req, user, _) => withUser(user)(u => handleRoutes(req, u))),
-    AdminExtensionBackofficeAuthRoute("GET", s"$boPath/routes/:routeId", wantsBody = false, (ctx, _, user, _) => withUser(user)(u => handleRoute(ctx.named("routeId"), u))),
-    AdminExtensionBackofficeAuthRoute("GET", s"$boPath/routes/:routeId/detect", wantsBody = false, (ctx, _, user, _) => withUser(user)(u => handleDetect(ctx.named("routeId"), u))),
-    AdminExtensionBackofficeAuthRoute("POST", s"$boPath/routes/:routeId/_enable", wantsBody = true, (ctx, _, user, body) => withUser(user)(u => handleEnable(ctx.named("routeId"), body, u))),
-    AdminExtensionBackofficeAuthRoute("POST", s"$boPath/routes/:routeId/_disable", wantsBody = false, (ctx, _, user, _) => withUser(user)(u => handleDisable(ctx.named("routeId"), u))),
-    AdminExtensionBackofficeAuthRoute("PUT", s"$boPath/routes/:routeId/config", wantsBody = true, (ctx, _, user, body) => withUser(user)(u => handleConfig(ctx.named("routeId"), body, u))),
-    AdminExtensionBackofficeAuthRoute("GET", s"$boPath/apps/:appId/history", wantsBody = false, (ctx, req, user, _) => withAppRights(user, ctx.named("appId"), write = false)((_, _) => handleHistory(ctx.named("appId"), req))),
-    AdminExtensionBackofficeAuthRoute("GET", s"$boPath/apps/:appId/savings", wantsBody = false, (ctx, _, user, _) => withAppRights(user, ctx.named("appId"), write = false)((_, _) => handleAppSavings(ctx.named("appId")))),
-    AdminExtensionBackofficeAuthRoute("GET", s"$boPath/savings", wantsBody = false, (_, _, user, _) => withUser(user)(_ => handleSavings())),
-    AdminExtensionBackofficeAuthRoute("POST", s"$boPath/apps/:appId/_wake", wantsBody = false, (ctx, _, user, _) => withAppRights(user, ctx.named("appId"), write = true)((_, _) => handleWake(ctx.named("appId")))),
-    AdminExtensionBackofficeAuthRoute("POST", s"$boPath/apps/:appId/_reap", wantsBody = false, (ctx, _, user, _) => withAppRights(user, ctx.named("appId"), write = true)((u, _) => handleReap(ctx.named("appId"), u.email))),
-    AdminExtensionBackofficeAuthRoute("POST", s"$boPath/apps/:appId/_reset", wantsBody = false, (ctx, _, user, _) => withAppRights(user, ctx.named("appId"), write = true)((u, _) => handleReset(ctx.named("appId"), u.email))),
-    AdminExtensionBackofficeAuthRoute("GET", s"$boPath/clever/apps", wantsBody = false, (_, req, user, _) => withUser(user)(_ => handleCleverApps(req))),
-    AdminExtensionBackofficeAuthRoute("PUT", s"$boPath/settings", wantsBody = true, (_, _, user, body) => withUser(user)(u => handleSettings(body, u)))
+    consoleRoute("GET", "/overview")((_, caller, _) => handleOverview(caller)),
+    consoleRoute("GET", "/routes")((_, caller, _) => handleRoutes(caller)),
+    consoleRoute("GET", "/routes/:routeId")((ctx, caller, _) => handleRoute(ctx.named("routeId"), caller)),
+    consoleRoute("GET", "/routes/:routeId/detect")((ctx, caller, _) => handleDetect(ctx.named("routeId"), caller)),
+    consoleRoute("POST", "/routes/:routeId/_enable", wantsBody = true)((ctx, caller, body) => handleEnable(ctx.named("routeId"), body, caller)),
+    consoleRoute("POST", "/routes/:routeId/_disable")((ctx, caller, _) => handleDisable(ctx.named("routeId"), caller)),
+    consoleRoute("PUT", "/routes/:routeId/config", wantsBody = true)((ctx, caller, body) => handleConfig(ctx.named("routeId"), body, caller)),
+    consoleRoute("GET", "/apps/:appId/history")((ctx, caller, _) =>
+      withAppRights(caller, ctx.named("appId"), write = false)(id => handleHistory(id, caller.request))
+    ),
+    consoleRoute("GET", "/apps/:appId/savings")((ctx, caller, _) => withAppRights(caller, ctx.named("appId"), write = false)(handleAppSavings)),
+    consoleRoute("GET", "/savings")((_, caller, _) => handleSavings(caller)),
+    consoleRoute("POST", "/apps/:appId/_wake")((ctx, caller, _) => withAppRights(caller, ctx.named("appId"), write = true)(handleWake(_, caller))),
+    consoleRoute("POST", "/apps/:appId/_reap")((ctx, caller, _) => withAppRights(caller, ctx.named("appId"), write = true)(handleReap(_, caller))),
+    consoleRoute("POST", "/apps/:appId/_reset")((ctx, caller, _) => withAppRights(caller, ctx.named("appId"), write = true)(handleReset(_, caller))),
+    consoleRoute("GET", "/clever/apps")((_, caller, _) => handleCleverApps(caller)),
+    consoleRoute("PUT", "/settings", wantsBody = true)((_, caller, body) => withSuperAdmin(caller)(handleSettings(body, caller)))
   )
 
   override def frontendExtensions(): Seq[AdminExtensionFrontendExtension] =
@@ -300,7 +342,7 @@ class CleverCloudReaperExtension(val env: Env) extends AdminExtension {
 
   // helpers
 
-  private def readBody(body: Option[Source[ByteString, ?]]): Future[JsValue] = body match {
+  private def readBody(body: Body): Future[JsValue] = body match {
     case None         => Json.obj().vfuture
     case Some(source) => source.runFold(ByteString.empty)(_ ++ _).map(bs => Try(Json.parse(bs.utf8String)).getOrElse(Json.obj()))
   }
@@ -309,31 +351,32 @@ class CleverCloudReaperExtension(val env: Env) extends AdminExtension {
   private def notFound(message: String): Future[Result]   = Results.NotFound(Json.obj("error" -> message)).vfuture
   private def forbidden: Future[Result]                    = Results.Forbidden(Json.obj("error" -> "you are not allowed to do that")).vfuture
 
-  private def withUser(user: Option[BackOfficeUser])(f: BackOfficeUser => Future[Result]): Future[Result] = user match {
-    case None    => Results.Unauthorized(Json.obj("error" -> "not logged in")).vfuture
-    case Some(u) => f(u)
+  private def withSuperAdmin(caller: Caller)(f: => Future[Result]): Future[Result] = if (caller.superAdmin) f else forbidden
+
+  // the routes an app is managed through
+  private def routesOf(appId: String, managed: Map[String, ManagedApp]): Seq[NgRoute] = {
+    // the ones of the last run of the job: this node may not have the latest routes yet
+    val known = memory.state(appId).map(_.routes).getOrElse(Seq.empty).flatMap(id => env.proxyState.rawRoute(id))
+    managed.get(appId).map(_.routes.map(_._1)).getOrElse(Seq.empty) ++ known.filter(route => engine.allowed(route, appId))
   }
-
-  private def canRead(user: BackOfficeUser, route: NgRoute): Boolean =
-    user.rights.canReadTenant(route.location.tenant) && user.rights.canReadTeams(route.location.tenant, route.location.teams)
-
-  private def canWrite(user: BackOfficeUser, route: NgRoute): Boolean =
-    user.rights.canWriteTenant(route.location.tenant) && user.rights.canWriteTeams(route.location.tenant, route.location.teams)
 
   // an app is shared by its routes: acting on it takes rights on one of them at least
-  private def withAppRights(user: Option[BackOfficeUser], appId: Option[String], write: Boolean)(
-      f: (BackOfficeUser, String) => Future[Result]
-  ): Future[Result] = withUser(user) { u =>
+  private def withAppRights(caller: Caller, appId: Option[String], write: Boolean)(f: String => Future[Result]): Future[Result] =
     appId match {
-      case None     => badRequest("no app id")
-      case Some(id) =>
-        val routeIds = memory.state(id).map(_.routes).getOrElse(Seq.empty) ++
-          engine.managedApps().get(id).map(_.routeIds).getOrElse(Seq.empty)
-        val routes   = env.proxyState.allRawRoutes().filter(r => routeIds.contains(r.id))
-        val allowed  = u.rights.superAdmin || routes.exists(r => if (write) canWrite(u, r) else canRead(u, r))
-        if (allowed) f(u, id) else forbidden
+      case None                          => badRequest("no app id")
+      case Some(id) if caller.superAdmin => f(id)
+      case Some(id)                      =>
+        val allowed = routesOf(id, engine.managedApps()).exists(route => if (write) caller.canWrite(route) else caller.canRead(route))
+        if (allowed) f(id) else forbidden
     }
-  }
+
+  /** The apps with a route the caller can read. */
+  private def readableStates(caller: Caller): Seq[AppState] =
+    if (caller.superAdmin) memory.allStates()
+    else {
+      val managed = engine.managedApps()
+      memory.allStates().filter(state => routesOf(state.appId, managed).exists(caller.canRead))
+    }
 
   private def stateJson(appId: String): JsValue = {
     val state = memory.state(appId)
@@ -347,7 +390,7 @@ class CleverCloudReaperExtension(val env: Env) extends AdminExtension {
 
   // handlers
 
-  private def handleAccessPush(body: Option[Source[ByteString, ?]]): Future[Result] =
+  private def handleAccessPush(body: Body): Future[Result] =
     readBody(body).flatMap { json =>
       val accesses = json.asOpt[Map[String, Long]].getOrElse(Map.empty)
       store.recordAccess(accesses).map { merged =>
@@ -356,94 +399,101 @@ class CleverCloudReaperExtension(val env: Env) extends AdminExtension {
       }
     }
 
-  private def handleApps(filter: AppState => Boolean): Future[Result] =
-    Results.Ok(JsArray(memory.allStates().filter(filter).sortBy(_.appId).map(s => stateJson(s.appId)))).vfuture
+  private def handleApps(caller: Caller): Future[Result] =
+    Results.Ok(JsArray(readableStates(caller).sortBy(_.appId).map(s => stateJson(s.appId)))).vfuture
 
-  private def handleApp(appId: Option[String]): Future[Result] = appId match {
-    case None     => badRequest("no app id")
-    case Some(id) =>
-      memory.state(id) match {
-        case None    => notFound(s"the app $id is not managed by the reaper")
-        case Some(_) => Results.Ok(stateJson(id)).vfuture
-      }
+  private def handleApp(id: String): Future[Result] =
+    memory.state(id) match {
+      case None    => notFound(s"the app $id is not managed by the reaper")
+      case Some(_) => Results.Ok(stateJson(id)).vfuture
+    }
+
+  private def handleHistory(id: String, req: RequestHeader): Future[Result] = {
+    val page     = req.getQueryString("page").flatMap(_.toIntOption).filter(_ > 0).getOrElse(1)
+    val pageSize = req.getQueryString("page_size").flatMap(_.toIntOption).filter(_ > 0).map(Math.min(_, 500)).getOrElse(20)
+    store.history(id, (page - 1) * pageSize, pageSize).map(items => Results.Ok(JsArray(items.map(_.json))))
   }
 
-  private def handleHistory(appId: Option[String], req: RequestHeader): Future[Result] = appId match {
-    case None     => badRequest("no app id")
-    case Some(id) =>
-      val page     = req.getQueryString("page").flatMap(_.toIntOption).filter(_ > 0).getOrElse(1)
-      val pageSize = req.getQueryString("page_size").flatMap(_.toIntOption).filter(_ > 0).map(Math.min(_, 500)).getOrElse(20)
-      store.history(id, (page - 1) * pageSize, pageSize).map(items => Results.Ok(JsArray(items.map(_.json))))
-  }
+  private def handleAppSavings(id: String): Future[Result] = Results.Ok(savings.appReport(id)).vfuture
 
-  private def handleAppSavings(appId: Option[String]): Future[Result] = appId match {
-    case None     => badRequest("no app id")
-    case Some(id) => Results.Ok(savings.appReport(id)).vfuture
-  }
+  // the savings of the install for the super admins, the ones of the apps they can read for the others
+  private def handleSavings(caller: Caller): Future[Result] =
+    if (caller.superAdmin) savings.globalReport().map(json => Results.Ok(json))
+    else Results.Ok(savings.reportOf(readableStates(caller).map(_.appId).toSet)).vfuture
 
-  private def handleSavings(): Future[Result] = savings.globalReport().map(json => Results.Ok(json))
+  private def auditAction(caller: Caller, action: String, what: String, state: AppState, more: JsObject = Json.obj()): Unit =
+    caller.audit(
+      s"${action}_CLEVERCLOUD_REAPER_APP",
+      s"User asked the reaper to $what the Clever Cloud app ${state.name.getOrElse(state.appId)}",
+      Json.obj("app_id" -> state.appId, "app_name" -> state.name, "owner_id" -> state.ownerId, "routes" -> state.routes) ++ more
+    )
 
-  private def handleWake(appId: Option[String]): Future[Result] = appId match {
-    case None                => badRequest("no app id")
-    case Some(_) if isWorker => badRequest("wake ups are handled by the leaders")
-    case Some(id)            =>
+  private def handleWake(id: String, caller: Caller): Future[Result] =
+    if (isWorker) badRequest("wake ups are handled by the leaders")
+    else {
+      // nothing is done for an app that is up, or already on its way
+      val sleeping = memory.status(id).exists(s => s == ReaperStatus.Down || s == ReaperStatus.WaitingForShutdown)
+      val source   = caller.request.getQueryString("source").filter(_ == trafficSource).getOrElse("manual")
       engine.wake(id).map {
         case None    => Results.NotFound(Json.obj("error" -> s"the app $id is not managed by the reaper"))
-        case Some(s) => Results.Ok(stateJson(s.appId))
+        case Some(s) =>
+          if (sleeping) auditAction(caller, "WAKE", "wake up", s, Json.obj("source" -> source))
+          Results.Ok(stateJson(s.appId))
       }
-  }
+    }
 
-  private def handleReap(appId: Option[String], by: String): Future[Result] = appId match {
-    case None                => badRequest("no app id")
-    case Some(_) if isWorker => badRequest("only the leaders can do that")
-    case Some(id)            =>
-      engine.reap(id, by).map {
+  private def handleReap(id: String, caller: Caller): Future[Result] =
+    if (isWorker) badRequest("only the leaders can do that")
+    else
+      engine.reap(id, caller.name).map {
         case Left(err) => Results.Conflict(Json.obj("error" -> err))
-        case Right(s)  => Results.Ok(stateJson(s.appId))
+        case Right(s)  =>
+          auditAction(caller, "REAP", "put to sleep", s)
+          Results.Ok(stateJson(s.appId))
       }
-  }
 
-  private def handleReset(appId: Option[String], by: String): Future[Result] = appId match {
-    case None                => badRequest("no app id")
-    case Some(_) if isWorker => badRequest("only the leaders can do that")
-    case Some(id)            =>
-      engine.reset(id, by).map {
+  private def handleReset(id: String, caller: Caller): Future[Result] =
+    if (isWorker) badRequest("only the leaders can do that")
+    else
+      engine.reset(id, caller.name).map {
         case Left(err) => Results.Conflict(Json.obj("error" -> err))
-        case Right(s)  => Results.Ok(stateJson(s.appId))
+        case Right(s)  =>
+          auditAction(caller, "RESET", "reset", s)
+          Results.Ok(stateJson(s.appId))
       }
-  }
 
-  private def handleOverview(): Future[Result] = {
-    val states = memory.allStates()
-    Results
-      .Ok(
-        Json.obj(
-          "token_configured" -> api.configured,
-          "api_url"          -> conf.apiUrl,
-          "dry_run"          -> conf.dryRun,
-          "settings"         -> memory.settings.json,
-          "cluster_mode"     -> env.clusterConfig.mode.name,
-          "timezone"         -> conf.timezone.getId,
-          "interval"         -> conf.interval.toMillis,
-          "fast_interval"    -> conf.fastInterval.toMillis,
-          "last_tick"        -> engine.lastTickJson,
-          "apps"             -> states.size,
-          "by_status"        -> JsObject(ReaperStatus.values.toSeq.map(s => s.toString -> JsNumber(states.count(_.status == s))))
-        )
-      )
-      .vfuture
+  private def handleOverview(caller: Caller): Future[Result] = {
+    val states   = readableStates(caller)
+    val overview = Json.obj(
+      "token_configured" -> api.configured,
+      "dry_run"          -> conf.dryRun,
+      "settings"         -> Json.obj("kill_switch" -> memory.settings.killSwitch),
+      "cluster_mode"     -> env.clusterConfig.mode.name,
+      "timezone"         -> conf.timezone.getId,
+      "interval"         -> conf.interval.toMillis,
+      "fast_interval"    -> conf.fastInterval.toMillis,
+      "last_tick"        -> Json.obj("at" -> engine.lastTickJson.select("at").asOpt[Long]),
+      "super_admin"      -> caller.superAdmin,
+      "apps"             -> states.size,
+      "by_status"        -> JsObject(ReaperStatus.values.toSeq.map(s => s.toString -> JsNumber(states.count(_.status == s))))
+    )
+    // how the install is set up, and who changed it
+    val details  =
+      if (!caller.superAdmin) Json.obj()
+      else Json.obj("api_url" -> conf.apiUrl, "settings" -> memory.settings.json, "last_tick" -> engine.lastTickJson)
+    Results.Ok(overview ++ details).vfuture
   }
 
   /** One route with what the reaper knows of it, and the other routes that manage the same app. */
-  private def handleRoute(routeId: Option[String], user: BackOfficeUser): Future[Result] =
+  private def handleRoute(routeId: Option[String], caller: Caller): Future[Result] =
     routeId.flatMap(id => env.proxyState.rawRoute(id)) match {
       case None                                => notFound(s"route ${routeId.getOrElse("")} not found")
-      case Some(route) if !canRead(user, route) => forbidden
+      case Some(route) if !caller.canRead(route) => forbidden
       case Some(route)                         =>
         val row      = routeRow(route) - "search"
         val appId    = row.select("reaper").select("app_id").asOpt[String]
         val siblings = appId.toSeq.flatMap { id =>
-          engine.managedApps().get(id).toSeq.flatMap(_.routes.map(_._1)).filter(_.id != route.id).distinctBy(_.id)
+          engine.managedApps().get(id).toSeq.flatMap(_.routes.map(_._1)).filter(r => r.id != route.id && caller.canRead(r)).distinctBy(_.id)
         }
         Results.Ok(row ++ Json.obj("siblings" -> siblings.map(r => Json.obj("id" -> r.id, "name" -> r.name)))).vfuture
     }
@@ -452,12 +502,15 @@ class CleverCloudReaperExtension(val env: Env) extends AdminExtension {
    * The Clever Cloud app a route leads to, from the hosts of its targets and the domains of the apps
    * the token can see. The apps are listed again when the cached list has no match: the app may be new.
    */
-  private def handleDetect(routeId: Option[String], user: BackOfficeUser): Future[Result] =
+  private def handleDetect(routeId: Option[String], caller: Caller): Future[Result] =
     routeId.flatMap(id => env.proxyState.rawRoute(id)) match {
       case None                                 => notFound(s"route ${routeId.getOrElse("")} not found")
-      case Some(route) if !canRead(user, route) => forbidden
+      case Some(route) if !caller.canRead(route) => forbidden
       case Some(route)                          =>
         val hosts = route.backend.targets.map(t => CleverAppIds.host(t.hostname)).distinct
+        // only the apps the tenant of the route can manage
+        def candidatesIn(apps: Seq[CleverApp]): Seq[AppDetection] =
+          CleverAppIds.candidates(route, apps).filter(c => conf.scopes.allows(route.location, c.appId, c.ownerId.orElse(engine.ownerOf(c.appId))))
         def found(candidates: Seq[AppDetection]): Result =
           Results.Ok(candidates.head.json.asObject ++ Json.obj("candidates" -> JsArray(candidates.map(_.json))))
         def none: Result                                 =
@@ -469,18 +522,18 @@ class CleverCloudReaperExtension(val env: Env) extends AdminExtension {
           )
         if (!api.configured) {
           // the default domain needs no api call
-          val candidates = CleverAppIds.candidates(route, Seq.empty)
+          val candidates = candidatesIn(Seq.empty)
           (if (candidates.isEmpty) none else found(candidates)).vfuture
         } else
           cleverApps().flatMap {
-            case Right(apps) if CleverAppIds.candidates(route, apps).nonEmpty => found(CleverAppIds.candidates(route, apps)).vfuture
-            case _                                                            =>
+            case Right(apps) if candidatesIn(apps).nonEmpty => found(candidatesIn(apps)).vfuture
+            case _                                          =>
               cleverApps(force = true).map {
                 case Left(err)  =>
-                  val candidates = CleverAppIds.candidates(route, Seq.empty)
+                  val candidates = candidatesIn(Seq.empty)
                   if (candidates.nonEmpty) found(candidates) else Results.BadGateway(Json.obj("error" -> s"could not list the Clever Cloud apps: $err"))
                 case Right(apps) =>
-                  val candidates = CleverAppIds.candidates(route, apps)
+                  val candidates = candidatesIn(apps)
                   if (candidates.isEmpty) none else found(candidates)
               }
           }
@@ -494,7 +547,8 @@ class CleverCloudReaperExtension(val env: Env) extends AdminExtension {
    *  - `page` (from 1) and `page_size`, or `all=true` for every matching route at once.
    * `search`, `reaper` (all, enabled, disabled) and `status` filter as well.
    */
-  private def handleRoutes(req: RequestHeader, user: BackOfficeUser): Future[Result] = {
+  private def handleRoutes(caller: Caller): Future[Result] = {
+    val req      = caller.request
     val search   = req.getQueryString("search").map(_.trim.toLowerCase).filter(_.nonEmpty)
     val reaper   = req.getQueryString("reaper").map(_.trim.toLowerCase).getOrElse("all")
     val status   = req.getQueryString("status").flatMap(ReaperStatus.parse)
@@ -516,7 +570,7 @@ class CleverCloudReaperExtension(val env: Env) extends AdminExtension {
     }
     val filtered = env.proxyState
       .allRawRoutes()
-      .filter(r => canRead(user, r))
+      .filter(caller.canRead)
       .map(routeRow)
       .filter { row =>
         val enabled = row.select("reaper").select("enabled").asOpt[Boolean].getOrElse(false)
@@ -558,13 +612,16 @@ class CleverCloudReaperExtension(val env: Env) extends AdminExtension {
   private def routeRow(route: NgRoute): JsObject = {
     val instance = route.plugins.slots.find(_.plugin == pluginId)
     val config   = instance.flatMap(i => CleverCloudReaperConfig.format.reads(i.config.raw).asOpt)
-    val appId    = config.flatMap(_.appId).orElse(detectApp(route))
+    val appId    = config.flatMap(_.appId).orElse(detectApp(route).filter(id => engine.allowed(route, id)))
+    // nothing is said of an app the tenant of the route is not given
+    val allowed  = appId.exists(id => engine.allowed(route, id))
+    val managed  = appId.filter(_ => allowed)
     val detected = config.flatMap(_.appId).isEmpty && appId.isDefined
     val enabled  = instance.exists(_.enabled)
     val domains  = route.frontend.domains.map(_.raw)
     val targets  = route.backend.targets.map(t => s"${if (t.tls) "https" else "http"}://${t.hostname}:${t.port}")
-    val state    = appId.flatMap(memory.state)
-    val access   = appId.flatMap(memory.lastAccess)
+    val state    = managed.flatMap(memory.state)
+    val access   = managed.flatMap(memory.lastAccess)
     def first(values: Seq[String]): String =
       values.headOption.map(_ + (if (values.size > 1) s" +${values.size - 1}" else "")).getOrElse("")
     Json.obj(
@@ -578,39 +635,70 @@ class CleverCloudReaperExtension(val env: Env) extends AdminExtension {
         "enabled"   -> enabled,
         "config"    -> config.map(_.json).getOrElse(JsNull).asValue,
         "app_id"    -> appId,
-        "detected"  -> detected
+        "detected"  -> detected,
+        "allowed"   -> (appId.isEmpty || allowed)
       ),
-      "state"          -> appId.map(stateJson).getOrElse(JsNull).asValue,
+      "state"          -> managed.map(stateJson).getOrElse(JsNull).asValue,
       // what the columns of the otoroshi table show, filter and sort on
       "frontend"       -> first(domains),
       "backend"        -> first(targets.map(_.replaceFirst("^https?://", ""))),
       "app"            -> appId.map(id => state.flatMap(_.name).getOrElse(id)).getOrElse("").asInstanceOf[String],
       "reaper_status"  -> (if (enabled) "enabled" else "disabled"),
-      "status_label"   -> (if (!enabled) "" else state.map(s => statusLabels(s.status)).getOrElse("Pending")),
+      "status_label"   -> (if (!enabled) ""
+                           else if (appId.isDefined && !allowed) "Not allowed"
+                           else state.map(s => statusLabels(s.status)).getOrElse("Pending")),
       "last_access_at" -> (if (enabled) access.getOrElse(0L) else 0L),
       "reap_at"        -> (if (!enabled) 0L
                            else state.filter(_.status == ReaperStatus.Up).map(s => ReaperRules.lastActivity(s, access) + s.gracePeriod).getOrElse(0L)),
-      "saved"          -> (if (!enabled || !savings.enabled) BigDecimal(0) else appId.map(id => savings.appTotal(id)).getOrElse(BigDecimal(0))),
+      "saved"          -> (if (!enabled || !savings.enabled) BigDecimal(0) else managed.map(id => savings.appTotal(id)).getOrElse(BigDecimal(0))),
       "search"         -> (Seq(route.name, route.id) ++ domains ++ targets ++ appId.toSeq ++ state.flatMap(_.name).toSeq)
         .mkString(" ")
         .toLowerCase
     )
   }
 
-  /** Re-reads the route from the datastore: the in memory one has its vault secrets resolved. */
-  private def updateRoute(routeId: Option[String], user: BackOfficeUser)(f: NgRoute => Either[String, NgRoute]): Future[Either[Result, NgRoute]] =
+  /**
+   * Changes a route the way the admin api does: with its validators, its audit event and its alert. The
+   * route is read again from the datastore, the in memory one has its vault secrets resolved.
+   */
+  private def updateRoute(routeId: Option[String], caller: Caller)(
+      f: NgRoute => Future[Either[String, NgRoute]]
+  ): Future[Either[Result, NgRoute]] =
     routeId match {
       case None     => Left(Results.BadRequest(Json.obj("error" -> "no route id"))).vfuture
       case Some(id) =>
         env.datastores.routeDataStore.findById(id).flatMap {
-          case None                               => Left(Results.NotFound(Json.obj("error" -> s"route $id not found"))).vfuture
-          case Some(route) if !canWrite(user, route) =>
+          case None                                   => Left(Results.NotFound(Json.obj("error" -> s"route $id not found"))).vfuture
+          case Some(route) if !caller.canWrite(route) =>
             Left(Results.Forbidden(Json.obj("error" -> "you are not allowed to change this route"))).vfuture
-          case Some(route)                        =>
-            f(route) match {
+          case Some(route)                            =>
+            f(route).flatMap {
               case Left(err)      => Left(Results.BadRequest(Json.obj("error" -> err))).vfuture
-              case Right(updated) => env.datastores.routeDataStore.set(updated).map(_ => Right(updated))
+              case Right(changed) =>
+                val updated = changed.copy(metadata = changed.metadata + ("updated_at" -> DateTime.now().toString))
+                caller.refusal(updated) match {
+                  case Some(err) => Left(Results.BadRequest(Json.obj("error" -> err))).vfuture
+                  case None      =>
+                    env.datastores.routeDataStore.set(updated).map {
+                      case false => Left(Results.InternalServerError(Json.obj("error" -> "route not stored ...")))
+                      case true  =>
+                        caller.audit("UPDATE_ROUTE", "User updated a route", updated.json, Some("RouteUpdatedAlert"))
+                        Right(updated)
+                    }
+                }
             }
+        }
+    }
+
+  /** The route, if its tenant can manage the app it is set on. */
+  private def ifAllowed(route: NgRoute, config: CleverCloudReaperConfig)(updated: => NgRoute): Future[Either[String, NgRoute]] =
+    CleverAppIds.resolve(route, config) match {
+      case None        => Right(updated).vfuture
+      case Some(appId) =>
+        engine.checkAllowed(route, appId).map {
+          case true  => Right(updated)
+          case false =>
+            Left(s"the tenant of this route is not given the clever cloud app $appId: a super admin can add it to the 'tenants' setting of the extension")
         }
     }
 
@@ -639,30 +727,30 @@ class CleverCloudReaperExtension(val env: Env) extends AdminExtension {
       case _                                   => current
     }
 
-  private def handleEnable(routeId: Option[String], body: Option[Source[ByteString, ?]], user: BackOfficeUser): Future[Result] =
+  private def handleEnable(routeId: Option[String], body: Body, caller: Caller): Future[Result] =
     readBody(body).flatMap { patch =>
-      updateRoute(routeId, user) { route =>
-        val config = mergeConfig(currentConfig(route), patch)
+      updateRoute(routeId, caller) { route =>
+        val config  = mergeConfig(currentConfig(route), patch)
         val withApp = if (config.appId.isDefined) config else config.copy(appId = detectApp(route))
-        if (withApp.appId.isEmpty) Left("the clever cloud app behind this route could not be guessed, please choose one")
-        else Right(withPlugin(route, enabled = true, withApp))
+        if (withApp.appId.isEmpty) Left("the clever cloud app behind this route could not be guessed, please choose one").vfuture
+        else ifAllowed(route, withApp)(withPlugin(route, enabled = true, withApp))
       }.flatMap {
         case Left(result) => result.vfuture
         case Right(route) => engine.routeEnabled(route.id).map(_ => Results.Ok(routeRow(route) - "search"))
       }
     }
 
-  private def handleDisable(routeId: Option[String], user: BackOfficeUser): Future[Result] =
-    updateRoute(routeId, user) { route =>
-      if (!route.plugins.slots.exists(_.plugin == pluginId)) Left("the reaper is not installed on this route")
-      else Right(withPlugin(route, enabled = false, currentConfig(route)))
+  private def handleDisable(routeId: Option[String], caller: Caller): Future[Result] =
+    updateRoute(routeId, caller) { route =>
+      if (!route.plugins.slots.exists(_.plugin == pluginId)) Left("the reaper is not installed on this route").vfuture
+      else Right(withPlugin(route, enabled = false, currentConfig(route))).vfuture
     }.flatMap {
       case Left(result) => result.vfuture
       case Right(route) =>
-        CleverAppIds.resolve(route, currentConfig(route)) match {
+        CleverAppIds.resolve(route, currentConfig(route)).filter(appId => engine.allowed(route, appId)) match {
           // the app is started if no other route keeps it under the reaper, nothing would wake it up otherwise
           case Some(appId) if !isWorker =>
-            engine.release(appId, s"the reaper was disabled on route '${route.name}' by ${user.email}", ignoring = Some(route.id)).map {
+            engine.release(appId, s"the reaper was disabled on route '${route.name}' by ${caller.name}", ignoring = Some(route.id)).map {
               case Left(err) => Results.Ok(routeRow(route) - "search" ++ Json.obj("warning" -> s"could not start the app: $err"))
               case Right(_)  => Results.Ok(routeRow(route) - "search")
             }
@@ -670,12 +758,14 @@ class CleverCloudReaperExtension(val env: Env) extends AdminExtension {
         }
     }
 
-  private def handleConfig(routeId: Option[String], body: Option[Source[ByteString, ?]], user: BackOfficeUser): Future[Result] =
+  private def handleConfig(routeId: Option[String], body: Body, caller: Caller): Future[Result] =
     readBody(body).flatMap { patch =>
-      updateRoute(routeId, user) { route =>
+      updateRoute(routeId, caller) { route =>
         route.plugins.slots.find(_.plugin == pluginId) match {
-          case None       => Left("the reaper is not installed on this route")
-          case Some(slot) => Right(withPlugin(route, enabled = slot.enabled, mergeConfig(currentConfig(route), patch)))
+          case None       => Left("the reaper is not installed on this route").vfuture
+          case Some(slot) =>
+            val config = mergeConfig(currentConfig(route), patch)
+            ifAllowed(route, config)(withPlugin(route, enabled = slot.enabled, config))
         }
       }.map {
         case Left(result) => result
@@ -683,30 +773,53 @@ class CleverCloudReaperExtension(val env: Env) extends AdminExtension {
       }
     }
 
-  private def handleCleverApps(req: RequestHeader): Future[Result] =
+  /**
+   * The apps a caller chooses from: all of them for the super admins. The others get the ones written in
+   * the scopes of the routes they can change, and the ones these routes already lead to.
+   */
+  private def choosableApps(caller: Caller, apps: Seq[CleverApp]): Seq[CleverApp] =
+    if (caller.superAdmin) apps
+    else {
+      val routes    = env.proxyState.allRawRoutes().filter(caller.canWrite)
+      val locations = routes.map(_.location).distinct
+      val byHost    = CleverAppIds.byHost(apps)
+      val leadsTo   = routes
+        .flatMap(route => (currentConfig(route).appId.toSeq ++ CleverAppIds.lookup(route, byHost)).map(_ -> route.location))
+        .groupMap(_._1)(_._2)
+      apps.filter { app =>
+        locations.exists(l => conf.scopes.grants(l, app.id, Some(app.ownerId))) ||
+        leadsTo.getOrElse(app.id, Seq.empty).exists(l => conf.scopes.allows(l, app.id, Some(app.ownerId)))
+      }
+    }
+
+  private def handleCleverApps(caller: Caller): Future[Result] =
     if (!api.configured) Results.Ok(Json.arr()).vfuture
     else
-      cleverApps(force = req.getQueryString("force").contains("true")).map {
+      cleverApps(force = caller.request.getQueryString("force").contains("true")).map {
         case Left(err)  => Results.BadGateway(Json.obj("error" -> err.toString))
         case Right(all) =>
-          Results.Ok(JsArray(all.map { app =>
+          Results.Ok(JsArray(choosableApps(caller, all).map { app =>
             app.json.asObject ++ Json.obj("label" -> s"${app.name} (${app.ownerName.getOrElse(app.ownerId)}) - ${app.id}")
           }))
       }
 
-  private def handleSettings(body: Option[Source[ByteString, ?]], user: BackOfficeUser): Future[Result] =
-    if (!user.rights.superAdmin) forbidden
-    else
-      readBody(body).flatMap { json =>
-        val settings = memory.settings.copy(
-          killSwitch = json.select("kill_switch").asOpt[Boolean].getOrElse(memory.settings.killSwitch),
-          updatedAt = Some(System.currentTimeMillis()),
-          updatedBy = Some(user.email)
+  private def handleSettings(body: Body, caller: Caller): Future[Result] =
+    readBody(body).flatMap { json =>
+      val settings = memory.settings.copy(
+        killSwitch = json.select("kill_switch").asOpt[Boolean].getOrElse(memory.settings.killSwitch),
+        updatedAt = Some(System.currentTimeMillis()),
+        updatedBy = Some(caller.name)
+      )
+      store.saveSettings(settings).map { _ =>
+        memory.settings = settings
+        logger.info(s"clevercloud reaper kill switch ${if (settings.killSwitch) "on" else "off"} by ${caller.name}")
+        caller.audit(
+          "UPDATE_CLEVERCLOUD_REAPER_SETTINGS",
+          s"User turned the kill switch of the Clever Cloud reaper ${if (settings.killSwitch) "on" else "off"}",
+          settings.json,
+          Some("CleverCloudReaperSettingsUpdatedAlert")
         )
-        store.saveSettings(settings).map { _ =>
-          memory.settings = settings
-          logger.info(s"clevercloud reaper kill switch ${if (settings.killSwitch) "on" else "off"} by ${user.email}")
-          Results.Ok(settings.json)
-        }
+        Results.Ok(settings.json)
       }
+    }
 }

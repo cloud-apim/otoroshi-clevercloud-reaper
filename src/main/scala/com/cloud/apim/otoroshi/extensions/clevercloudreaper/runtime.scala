@@ -28,7 +28,10 @@ final case class ReaperConfiguration(
     fastInterval: FiniteDuration,
     accessFlushInterval: FiniteDuration,
     historySize: Int,
-    savings: SavingsSettings = SavingsSettings()
+    savings: SavingsSettings = SavingsSettings(),
+    scopes: AppScopes = AppScopes(),
+    // seconds, like the grace period of the routes
+    minGracePeriod: Long = 0L
 )
 
 final case class SavingsSettings(
@@ -58,7 +61,9 @@ object ReaperConfiguration {
       currency = configuration.getOptional[String]("savings.currency").map(_.trim.toUpperCase).filter(_.nonEmpty).getOrElse("EUR"),
       refreshInterval = configuration.getOptional[Long]("savings.refresh-interval").getOrElse(21600000L).millis,
       historyDays = configuration.getOptional[Int]("savings.history-days").getOrElse(400)
-    )
+    ),
+    scopes = AppScopes.from(configuration, "tenants"),
+    minGracePeriod = configuration.getOptional[Long]("min-grace-period").filter(_ > 0L).getOrElse(0L)
   )
 }
 

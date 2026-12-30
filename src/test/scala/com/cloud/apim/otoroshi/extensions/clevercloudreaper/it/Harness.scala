@@ -152,7 +152,7 @@ class FakeClever(val appId: String, val ownerId: String = "orga_test", startDela
 }
 
 /** A real otoroshi, in this process, with the extension on the classpath and a fake clever cloud. */
-class Gateway(apiUrl: String) {
+class Gateway(apiUrl: String, settings: String = "") {
 
   val port: Int = Ports.free
 
@@ -168,6 +168,7 @@ class Gateway(apiUrl: String) {
         |  job.interval = 1000
         |  job.fast-interval = 500
         |  access-flush-interval = 500
+        |  $settings
         |}
         |""".stripMargin)
       .resolve()
@@ -198,9 +199,14 @@ class Gateway(apiUrl: String) {
       .withHttpHeaders("Host" -> "otoroshi-api.oto.tools", "Content-Type" -> "application/json")
       .withAuth("admin-api-apikey-id", "admin-api-apikey-secret", WSAuthScheme.BASIC)
 
-  def createRoute(id: String, backendPort: Int, plugins: Seq[NgPluginInstance]): NgRoute = {
+  def createRoute(
+      id: String,
+      backendPort: Int,
+      plugins: Seq[NgPluginInstance],
+      location: EntityLocation = EntityLocation.default
+  ): NgRoute = {
     val route = NgRoute(
-      location = EntityLocation.default,
+      location = location,
       id = s"route_$id",
       name = id,
       description = id,

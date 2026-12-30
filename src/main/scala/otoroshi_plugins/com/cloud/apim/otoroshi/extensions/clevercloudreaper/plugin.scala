@@ -164,7 +164,8 @@ class CleverCloudReaper extends NgAccessValidator {
       case None      => NgAccess.NgAllowed.vfuture
       case Some(ext) =>
         val config = ctx.cachedConfig(internalName)(CleverCloudReaperConfig.format).getOrElse(CleverCloudReaperConfig.default)
-        CleverAppIds.resolve(ctx.route, config) match {
+        // a route whose tenant is not given the app is served as if the plugin was not there
+        CleverAppIds.resolve(ctx.route, config).filter(appId => ext.engine.allowed(ctx.route, appId)) match {
           case None        => NgAccess.NgAllowed.vfuture
           case Some(appId) => handle(ext, appId, config, ctx)
         }

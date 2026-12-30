@@ -50,17 +50,45 @@ class ReaperEngine(
 
   def lastTickJson: JsObject = lastTick.get()
 
-  /** Every app the reaper manages right now, from the routes this node runs. */
-  def managedApps(routes: Seq[NgRoute] = env.proxyState.allRoutes()): Map[String, ManagedApp] =
-    routes
-      .flatMap { route =>
-        route.plugins.slots.find(s => s.plugin == pluginId && s.enabled).flatMap { instance =>
-          val config = CleverCloudReaperConfig.format.reads(instance.config.raw).getOrElse(CleverCloudReaperConfig.default)
-          CleverAppIds.resolve(route, config).map(appId => (appId, route, config))
-        }
+  /** The owner Clever Cloud gave for the app. A route can say another one, which is only a hint. */
+  def ownerOf(appId: String): Option[String] = owners.get(appId).orElse(memory.state(appId).flatMap(_.ownerId))
+
+  def learnOwners(apps: Seq[CleverApp]): Unit = apps.foreach(a => owners.put(a.id, a.ownerId))
+
+  /** Whether the tenant of a route can manage an app: see `AppScopes`. */
+  def allowed(route: NgRoute, appId: String): Boolean = conf.scopes.allows(route.location, appId, ownerOf(appId))
+
+  private def ownerMissing(route: NgRoute, appId: String): Boolean =
+    ownerOf(appId).isEmpty && conf.scopes.needsOwner(route.location, appId)
+
+  /** Same as `allowed`, asking Clever Cloud for the owner of the app when the answer depends on it. */
+  def checkAllowed(route: NgRoute, appId: String): Future[Boolean] =
+    if (api.configured && ownerMissing(route, appId))
+      api.summary().map { apps =>
+        apps.foreach(learnOwners)
+        allowed(route, appId)
       }
+    else allowed(route, appId).vfuture
+
+  // the app each route is set on, whether its tenant can manage it or not
+  private def requestedApps(routes: Seq[NgRoute]): Seq[(String, NgRoute, CleverCloudReaperConfig)] =
+    routes.flatMap { route =>
+      route.plugins.slots.find(s => s.plugin == pluginId && s.enabled).flatMap { instance =>
+        val config = CleverCloudReaperConfig.format.reads(instance.config.raw).getOrElse(CleverCloudReaperConfig.default)
+        CleverAppIds
+          .resolve(route, config)
+          .map(appId => (appId, route, config.copy(gracePeriod = Math.max(config.gracePeriod, conf.minGracePeriod))))
+      }
+    }
+
+  private def managed(requested: Seq[(String, NgRoute, CleverCloudReaperConfig)]): Map[String, ManagedApp] =
+    requested
+      .filter { case (appId, route, _) => allowed(route, appId) }
       .groupBy(_._1)
       .map { case (appId, items) => appId -> ManagedApp(appId, items.map(i => (i._2, i._3))) }
+
+  /** Every app the reaper manages right now, from the routes this node runs. */
+  def managedApps(routes: Seq[NgRoute] = env.proxyState.allRoutes()): Map[String, ManagedApp] = managed(requestedApps(routes))
 
   private def sequentially[A](items: Seq[A])(f: A => Future[Unit]): Future[Unit] =
     items.foldLeft(Future.unit)((acc, item) => acc.flatMap(_ => f(item).recover { case NonFatal(e) => logger.error("reaper error", e) }))
@@ -89,50 +117,79 @@ class ReaperEngine(
     } else store.recentlyDisabled().flatMap { disabled =>
       // a route the reaper was just disabled on can still be enabled in the proxy state of this node:
       // managing its app again would undo the release of the app
-      val managed    = managedApps(env.proxyState.allRoutes().filterNot(r => disabled.contains(r.id)))
+      val requested = requestedApps(env.proxyState.allRoutes().filterNot(r => disabled.contains(r.id)))
       if (full) lastFullTick.set(now)
-      val candidates =
-        if (full) managed.values.toSeq
-        else
-          managed.values.toSeq.filter { m =>
-            memory.status(m.appId).forall(_.transitional) || pendingWakes.contains(m.appId)
-          }
-      val orphans    = if (full) handleOrphans(managed, now) else Future.unit
-      orphans.flatMap { _ =>
-        if (candidates.isEmpty) {
-          if (full) lastTick.set(Json.obj("at" -> now, "full" -> full, "apps" -> 0))
-          Future.unit
-        } else {
-          for {
-            apps     <- api.summary()
-            accesses <- store.allAccess()
-            wakes    <- store.wakesRequested(candidates.map(_.appId))
-            _        <- apps match {
-                          case Left(err)         =>
-                            throttled.warn("summary", s"could not list the clever cloud apps: $err")
-                            lastTick.set(Json.obj("at" -> now, "full" -> full, "error" -> err.toString))
-                            Future.unit
-                          case Right(cleverApps) =>
-                            throttled.reset("summary")
-                            val byId = cleverApps.map(a => a.id -> a).toMap
-                            cleverApps.foreach(a => owners.put(a.id, a.ownerId))
-                            memory.mergeAccess(accesses)
-                            sequentially(candidates) { m =>
-                              process(
-                                m,
-                                byId.get(m.appId),
-                                memory.lastAccess(m.appId),
-                                wakes.contains(m.appId) || pendingWakes.contains(m.appId),
-                                now
-                              ).map(_ => ())
-                            }.flatMap { _ =>
-                              lastTick.set(Json.obj("at" -> now, "full" -> full, "apps" -> candidates.size))
-                              // what the apps cost, read again now and then: off the decisions, a few per run
-                              if (full) savings.refreshDue(candidates.flatMap(m => memory.state(m.appId))) else Future.unit
-                            }
-                        }
-          } yield ()
+      // some tenants are given the apps of an owner: the apps are listed first when the owner of one is unknown
+      val listed    =
+        if (full && requested.exists { case (appId, route, _) => ownerMissing(route, appId) }) api.summary().map(_.some)
+        else None.vfuture
+      listed.flatMap { summary =>
+        summary.foreach(_.foreach(learnOwners))
+        val apps = managed(requested)
+        if (full) reportRefused(requested)
+        tickApps(apps, summary, now, full)
+      }
+    }
+  }
+
+  private def reportRefused(requested: Seq[(String, NgRoute, CleverCloudReaperConfig)]): Unit =
+    requested.filterNot { case (appId, route, _) => allowed(route, appId) }.foreach { case (appId, route, _) =>
+      throttled.warn(
+        s"refused-${route.id}-$appId",
+        s"the route '${route.name}' (${route.id}) is ignored: the tenant '${route.location.tenant.value}' is not given the clever cloud app $appId, see the 'tenants' setting"
+      )
+    }
+
+  private def tickApps(
+      managed: Map[String, ManagedApp],
+      listed: Option[Either[CleverError, Seq[CleverApp]]],
+      now: Long,
+      full: Boolean
+  ): Future[Unit] = {
+    val candidates =
+      if (full) managed.values.toSeq
+      else
+        managed.values.toSeq.filter { m =>
+          memory.status(m.appId).forall(_.transitional) || pendingWakes.contains(m.appId)
         }
+    val orphans    = if (full) handleOrphans(managed, now) else Future.unit
+    orphans.flatMap { _ =>
+      if (candidates.isEmpty) {
+        if (full) {
+          val error = listed.flatMap(_.left.toOption).map(err => Json.obj("error" -> err.toString)).getOrElse(Json.obj())
+          lastTick.set(Json.obj("at" -> now, "full" -> full, "apps" -> 0) ++ error)
+        }
+        Future.unit
+      } else {
+        for {
+          apps     <- listed.map(_.vfuture).getOrElse(api.summary())
+          accesses <- store.allAccess()
+          wakes    <- store.wakesRequested(candidates.map(_.appId))
+          _        <- apps match {
+                        case Left(err)         =>
+                          throttled.warn("summary", s"could not list the clever cloud apps: $err")
+                          lastTick.set(Json.obj("at" -> now, "full" -> full, "error" -> err.toString))
+                          Future.unit
+                        case Right(cleverApps) =>
+                          throttled.reset("summary")
+                          val byId = cleverApps.map(a => a.id -> a).toMap
+                          learnOwners(cleverApps)
+                          memory.mergeAccess(accesses)
+                          sequentially(candidates) { m =>
+                            process(
+                              m,
+                              byId.get(m.appId),
+                              memory.lastAccess(m.appId),
+                              wakes.contains(m.appId) || pendingWakes.contains(m.appId),
+                              now
+                            ).map(_ => ())
+                          }.flatMap { _ =>
+                            lastTick.set(Json.obj("at" -> now, "full" -> full, "apps" -> candidates.size))
+                            // what the apps cost, read again now and then: off the decisions, a few per run
+                            if (full) savings.refreshDue(candidates.flatMap(m => memory.state(m.appId))) else Future.unit
+                          }
+                      }
+        } yield ()
       }
     }
   }
@@ -154,7 +211,7 @@ class ReaperEngine(
           routes = m.routeIds,
           gracePeriod = m.gracePeriodMillis,
           failTimeout = m.failTimeoutMillis,
-          ownerId = cleverApp.map(_.ownerId).orElse(m.ownerId).orElse(base.ownerId),
+          ownerId = cleverApp.map(_.ownerId).orElse(base.ownerId),
           name = cleverApp.map(_.name).orElse(base.name),
           cleverState = cleverApp.map(_.state).orElse(base.cleverState),
           lastCheckAt = Some(now)
@@ -296,7 +353,7 @@ class ReaperEngine(
       case Some(owner) => api.application(owner, appId)
       case None        =>
         api.summary().map(_.flatMap { apps =>
-          apps.foreach(a => owners.put(a.id, a.ownerId))
+          learnOwners(apps)
           apps.find(_.id == appId).toRight(CleverError(404, s"app $appId is not visible with the configured token"))
         })
     }

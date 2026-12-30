@@ -154,6 +154,10 @@ object CleverCloudReaperConfig {
   private def positive(json: JsValue, key: String, default: Long): Long =
     json.select(key).asOpt[Long].filter(_ >= 0L).getOrElse(default)
 
+  // the ids are parts of the paths of the clever cloud api
+  private def id(json: JsValue, key: String): Option[String] =
+    json.select(key).asOpt[String].map(_.trim).filter(_.matches("[A-Za-z0-9_-]+"))
+
   val format: Format[CleverCloudReaperConfig] = new Format[CleverCloudReaperConfig] {
     override def writes(o: CleverCloudReaperConfig): JsValue = Json.obj(
       "app_id"             -> o.appId,
@@ -170,8 +174,8 @@ object CleverCloudReaperConfig {
     )
     override def reads(json: JsValue): JsResult[CleverCloudReaperConfig] = Try {
       CleverCloudReaperConfig(
-        appId = json.select("app_id").asOpt[String].map(_.trim).filter(_.nonEmpty),
-        ownerId = json.select("owner_id").asOpt[String].map(_.trim).filter(_.nonEmpty),
+        appId = id(json, "app_id"),
+        ownerId = id(json, "owner_id"),
         gracePeriod = positive(json, "grace_period", default.gracePeriod),
         failTimeout = positive(json, "fail_timeout", default.failTimeout),
         allowWaitingPage = json.select("allow_waiting_page").asOpt[Boolean].getOrElse(default.allowWaitingPage),
@@ -214,6 +218,17 @@ object CleverAppIds {
 
   /** The host of a target or of a domain of an app: no port, no path, no trailing dot, lower case. */
   def host(value: String): String = value.trim.toLowerCase.takeWhile(c => c != '/' && c != ':').stripSuffix(".")
+
+  /** The apps on each domain, to look many routes up. */
+  def byHost(apps: Seq[CleverApp]): Map[String, Seq[String]] =
+    apps.flatMap(app => app.vhosts.map(v => host(v) -> app.id)).groupMap(_._1)(_._2)
+
+  /** The ids of the `candidates` of a route, from the apps on each domain. */
+  def lookup(route: NgRoute, byHost: Map[String, Seq[String]]): Seq[String] = {
+    val targets = route.backend.targets.map(t => host(t.hostname))
+    val hosts   = (targets ++ route.frontend.domains.map(d => host(d.domainLowerCase))).distinct
+    (targets.flatMap(fromHostname) ++ hosts.flatMap(h => byHost.getOrElse(h, Seq.empty))).distinct
+  }
 
   /**
    * The apps a route may lead to, the most likely first: a target on the default domain of an app, a

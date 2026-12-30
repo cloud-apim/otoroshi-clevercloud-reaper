@@ -8,6 +8,20 @@ import otoroshi.utils.syntax.implicits.*
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.Try
 
+/** The dates of the accesses come from the clocks of every node: none of them is ahead of the present. */
+object AccessDates {
+
+  // how far the clocks of two nodes can be apart
+  val clockSkew: Long = 60000L
+
+  /** A stored date. One that is ahead of the present says nothing. */
+  def stored(value: Option[Long], now: Long): Option[Long] = value.filter(_ <= now + clockSkew).map(Math.min(_, now))
+
+  /** The latest of a reported date and of the stored one. */
+  def latest(reported: Long, current: Option[Long], now: Long): Long =
+    Math.max(Math.min(reported, now), stored(current, now).getOrElse(0L))
+}
+
 /**
  * Everything the reaper persists, under `<storageRoot>:extensions:<extension>`. Only the leaders write
  * here: a worker's datastore is replaced by the leader's at each cluster sync, so the keys below are
@@ -55,20 +69,26 @@ class ReaperStore(env: Env, prefix: String) {
 
   // last accesses: one key per app, holding the latest access any node reported
 
-  def allAccess()(using ec: ExecutionContext): Future[Map[String, Long]] =
-    readAll(s"$prefix:access:*")(bs => bs.utf8String.toLongOption)
+  def allAccess()(using ec: ExecutionContext): Future[Map[String, Long]] = {
+    val now = System.currentTimeMillis()
+    readAll(s"$prefix:access:*")(bs => AccessDates.stored(bs.utf8String.toLongOption, now))
+  }
 
   /** Keeps the latest of what is stored and what is reported, per app. */
   def recordAccess(accesses: Map[String, Long])(using ec: ExecutionContext): Future[Map[String, Long]] =
     if (accesses.isEmpty) Map.empty[String, Long].vfuture
     else {
+      val now    = System.currentTimeMillis()
       val appIds = accesses.keys.toSeq
       redis.mget(appIds.map(accessKey)*).flatMap { stored =>
-        val merged = appIds.zip(stored).map { case (appId, current) =>
-          appId -> Math.max(accesses(appId), current.flatMap(_.utf8String.toLongOption).getOrElse(0L))
+        val merged  = appIds.zip(stored).map { case (appId, raw) =>
+          val current = raw.flatMap(_.utf8String.toLongOption)
+          (appId, current, AccessDates.latest(accesses(appId), current, now))
         }
-        val changed = merged.filter { case (appId, value) => value == accesses(appId) }
-        Future.sequence(changed.map { case (appId, value) => redis.set(accessKey(appId), value.toString) }).map(_ => merged.toMap)
+        val changed = merged.filter { case (_, current, value) => !current.contains(value) }
+        Future
+          .sequence(changed.map { case (appId, _, value) => redis.set(accessKey(appId), value.toString) })
+          .map(_ => merged.map { case (appId, _, value) => appId -> value }.toMap)
       }
     }
 
