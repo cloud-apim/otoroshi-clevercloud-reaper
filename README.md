@@ -85,7 +85,7 @@ uses, and to wake them up when someone does. The reaper uses the
 
 ## Requirements
 
-- Otoroshi **18.0.0** or later
+- Otoroshi **18.3.0** or later
 - Java **17** or later
 - A Clever Cloud **API token**, created with clever-tools 3.12 or later
 
