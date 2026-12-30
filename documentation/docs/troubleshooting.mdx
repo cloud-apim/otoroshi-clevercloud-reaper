@@ -24,6 +24,12 @@ The job could not list the apps on Clever Cloud. The message says why:
 While the runs fail, nothing changes: apps that are up stay up, apps that sleep stay asleep, and
 requests on them wait (`hold`) or get the waiting page.
 
+## A route is shown as "Not allowed"
+
+The tenant of the route is not given the app it names. Only the `default` tenant manages apps without
+any setting: add the tenant, with the owner of the app, to the
+[`tenants`](./reference/configuration#tenants) of the extension, and restart.
+
 ## An app never goes to sleep
 
 Open the route in the console and read its **Status**:

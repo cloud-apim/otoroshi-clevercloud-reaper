@@ -161,4 +161,9 @@ The console follows the Otoroshi rights of the user:
 - the table shows the routes the user can **read**, with their tenant and teams;
 - enabling, updating or disabling the reaper on a route needs the right to **write** it;
 - waking up, putting to sleep or resetting an app needs the right to write **one** of its routes;
+- the totals and the savings are the ones of the apps the user can read, and the list of apps the ones
+  their routes lead to or are given. Super admins see all of them;
 - the kill switch needs a **super admin**.
+
+The apps the routes of a tenant can manage are a setting of the extension: see
+[Tenants](./reference/configuration#tenants).

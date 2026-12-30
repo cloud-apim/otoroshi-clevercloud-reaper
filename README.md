@@ -151,6 +151,8 @@ The extension itself needs only the token. Everything else has a default:
 | `CLOUD_APIM_EXTENSIONS_CLEVERCLOUD_REAPER_TIMEZONE` | `Europe/Paris` | default timezone of the must-be-up ranges |
 | `CLOUD_APIM_EXTENSIONS_CLEVERCLOUD_REAPER_JOB_INTERVAL` | `30000` | how often every app is evaluated (ms) |
 | `CLOUD_APIM_EXTENSIONS_CLEVERCLOUD_REAPER_JOB_FAST_INTERVAL` | `5000` | how often apps in transit are followed (ms) |
+| `CLOUD_APIM_EXTENSIONS_CLEVERCLOUD_REAPER_TENANTS` | `default=*` | the apps the routes of each tenant can manage: `acme=orga_xxx,app_yyy;other=orga_zzz` |
+| `CLOUD_APIM_EXTENSIONS_CLEVERCLOUD_REAPER_MIN_GRACE_PERIOD` | `0` | the shortest grace period a route can ask for (s) |
 | `CLOUD_APIM_EXTENSIONS_CLEVERCLOUD_REAPER_ACCESS_FLUSH_INTERVAL` | `10000` | how often each node flushes its accesses (ms) |
 | `CLOUD_APIM_EXTENSIONS_CLEVERCLOUD_REAPER_HISTORY_SIZE` | `100` | transitions kept per app |
 | `CLOUD_APIM_EXTENSIONS_CLEVERCLOUD_REAPER_SAVINGS_ENABLED` | `true` | count what sleeping saved |

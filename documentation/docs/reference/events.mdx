@@ -1,11 +1,11 @@
 ---
 title: Events
-description: The analytics event sent at every transition, and the alert sent when an app goes into error.
+description: The analytics event sent at every transition, the alert sent when an app goes into error, and the audit events.
 ---
 
 # Events
 
-The reaper sends two kinds of Otoroshi events. Both go through the regular analytics pipeline, so
+The reaper sends its own Otoroshi events, and audit events for what people do. They all go through the regular analytics pipeline, so
 any [data exporter](https://maif.github.io/otoroshi/manual/docs/entities/data-exporters) can route
 them: Elasticsearch, Kafka, a webhook, a mailer, a file...
 
@@ -97,3 +97,16 @@ Exporter filter:
 ```
 
 The transition into `Error` also sends a `CleverCloudReaperEvent`, like any other.
+
+## Audit events
+
+What people and apikeys do is audited like the rest of the admin API, with an `AdminApiEvent`: who
+asked in `user` or `apiKey`, what in `action`, and the details in `metadata`.
+
+| `action` | Sent when | Alert |
+|---|---|---|
+| `UPDATE_ROUTE` | the reaper is enabled, configured or disabled on a route from the console | `RouteUpdatedAlert` |
+| `WAKE_CLEVERCLOUD_REAPER_APP` | a sleeping app is asked to wake up. `metadata.source` is `traffic` when a worker asks for a request | |
+| `REAP_CLEVERCLOUD_REAPER_APP` | an app is put to sleep by hand | |
+| `RESET_CLEVERCLOUD_REAPER_APP` | an app is reset | |
+| `UPDATE_CLEVERCLOUD_REAPER_SETTINGS` | the kill switch is turned on or off | `CleverCloudReaperSettingsUpdatedAlert` |

@@ -18,6 +18,10 @@ export REAPER=$OTO/api/extensions/cloud-apim/extensions/clevercloud-reaper
 
 The actions (`_wake`, `_reap`, `_reset`) must reach a **leader**: workers answer them with a `400`.
 
+An apikey with [rights of its own](https://maif.github.io/otoroshi/manual/docs/entities/apikeys)
+(`otoroshi-access-rights` in its metadata) works on the apps of its routes: the ones with a route it can
+read, or a route it can write for the actions. The others get a `403`, and the lists leave them out.
+
 ## List the apps
 
 ```bash
@@ -137,7 +141,8 @@ curl -u $AUTH $REAPER/savings
 ```
 
 What the sleeps saved for the whole install, the ones still running included. Amounts are in
-`currency`, rounded to four decimals.
+`currency`, rounded to four decimals. An apikey with rights of its own gets the savings of the apps it
+can read.
 
 ```json
 {
@@ -195,7 +200,7 @@ asleep. See [Savings](../savings) for what is counted.
 
 `PUT /api/extensions/cloud-apim/extensions/clevercloud-reaper/cluster/access` is how workers push
 their last accesses to the leaders: a JSON object of app ids to epoch milliseconds. It is not meant
-to be called by hand.
+to be called by hand, and takes the rights of a super admin, like the rest of the cluster API.
 
 ## Configuring routes
 

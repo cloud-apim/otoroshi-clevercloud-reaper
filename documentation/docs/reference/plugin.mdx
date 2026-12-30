@@ -13,7 +13,8 @@ description: The Clever Cloud Reaper plugin, its identifier, and every field of 
 | Instances per route | one |
 
 The plugin does nothing when the extension is disabled, and nothing on a route whose app cannot be
-found (no `app_id`, and no target on `app-<uuid>.cleverapps.io`).
+found (no `app_id`, and no target on `app-<uuid>.cleverapps.io`), or whose tenant is not given the app
+(see [Tenants](./configuration#tenants)).
 
 ## Configuration
 
@@ -21,7 +22,7 @@ found (no `app_id`, and no target on `app-<uuid>.cleverapps.io`).
 |---|---|---|---|
 | `app_id` | string | from the targets | the Clever Cloud app, `app_<uuid>` |
 | `owner_id` | string | discovered | its owner, `orga_<uuid>` or `user_<uuid>` |
-| `grace_period` | integer, seconds | `3600` | time without traffic before the app is put to sleep |
+| `grace_period` | integer, seconds | `3600` | time without traffic before the app is put to sleep, at least the `min-grace-period` of the extension |
 | `fail_timeout` | integer, seconds | `900` | time a start or a stop may take before the app goes into error; longest wait of a held request |
 | `allow_waiting_page` | boolean | `true` | serve the waiting page to browsers |
 | `api_behavior` | `hold` \| `unavailable` | `hold` | what the other requests get while the app wakes up |

@@ -38,6 +38,14 @@ otoroshi.admin-extensions.configurations.cloud-apim_extensions_clevercloudreaper
     fast-interval = 5000
   }
 
+  // the apps the routes of each tenant can manage, among the ones the token sees
+  tenants {
+    default = ["*"]
+  }
+
+  // the shortest grace period a route can ask for (seconds)
+  min-grace-period = 0
+
   // how often each node pushes the last accesses it saw (milliseconds)
   access-flush-interval = 10000
 
@@ -68,6 +76,8 @@ otoroshi.admin-extensions.configurations.cloud-apim_extensions_clevercloudreaper
 | `timezone` | `CLOUD_APIM_EXTENSIONS_CLEVERCLOUD_REAPER_TIMEZONE` | `Europe/Paris` |
 | `job.interval` | `CLOUD_APIM_EXTENSIONS_CLEVERCLOUD_REAPER_JOB_INTERVAL` | `30000` |
 | `job.fast-interval` | `CLOUD_APIM_EXTENSIONS_CLEVERCLOUD_REAPER_JOB_FAST_INTERVAL` | `5000` |
+| `tenants` | `CLOUD_APIM_EXTENSIONS_CLEVERCLOUD_REAPER_TENANTS` | every app for the `default` tenant |
+| `min-grace-period` | `CLOUD_APIM_EXTENSIONS_CLEVERCLOUD_REAPER_MIN_GRACE_PERIOD` | `0` |
 | `access-flush-interval` | `CLOUD_APIM_EXTENSIONS_CLEVERCLOUD_REAPER_ACCESS_FLUSH_INTERVAL` | `10000` |
 | `history-size` | `CLOUD_APIM_EXTENSIONS_CLEVERCLOUD_REAPER_HISTORY_SIZE` | `100` |
 | `savings.enabled` | `CLOUD_APIM_EXTENSIONS_CLEVERCLOUD_REAPER_SAVINGS_ENABLED` | `true` |
@@ -88,9 +98,48 @@ otoroshi.admin-extensions.configurations.cloud-apim_extensions_clevercloudreaper
   per run.
 - **`job.fast-interval`** sets how soon an app that finished starting is seen up, so how long held
   requests wait after the boot. It is also the pace of the job itself.
+- **`min-grace-period`**: in seconds, like the grace period of the routes. A route that asks for less
+  gets this one.
 - **`access-flush-interval`**: lower means fresher last accesses in the console and a slightly more
   accurate grace period, at the cost of more datastore writes (one per app with traffic, per node,
   per flush).
+
+## Tenants
+
+The Clever Cloud token is shared by the whole install, and every author of a route can name an app in
+its plugin. `tenants` says which apps the routes of each Otoroshi tenant can manage:
+
+```json5
+tenants {
+  // the default tenant manages every app the token sees. it is the default, write it to change it
+  default = ["*"]
+  // the apps of an organisation, and one more app
+  acme = ["orga_7d2a6c0e-5b1f-4e2d-9a8b-0123456789ab", "app_0f4c2b0e-1a2b-4c3d-8e9f-0123456789ab"]
+  // a team of a tenant
+  "acme/team-a" = ["orga_1b9e4f7a-3c2d-4a5b-8f6e-0123456789ab"]
+}
+```
+
+| Key | Gives apps to |
+|---|---|
+| `<tenant>` | every route of the tenant |
+| `<tenant>/<team>` | the routes of this team. A route with several teams gets what **each** of them is given |
+| `*` | the routes of every tenant |
+
+Each value is a list of owners (`orga_xxx`, `user_xxx`: all their apps), of apps (`app_xxx`), or `*`
+for everything. As an environment variable, the same thing is a string:
+
+```bash
+CLOUD_APIM_EXTENSIONS_CLEVERCLOUD_REAPER_TENANTS='acme=orga_7d2a...,app_0f4c...;acme/team-a=orga_1b9e...'
+```
+
+A tenant that is not listed manages no app. **An install that uses the reaper on the routes of other
+tenants than `default` has to list them.** To split the apps between the teams of the default tenant,
+write `default = []` (`default=` in the environment variable), then its teams.
+
+A route whose tenant is not given its app is served as if the plugin was not there. The logs say it,
+and the console shows the route as **Not allowed**. When no other route manages the app, it is started
+again if it sleeps.
 
 The settings of each route are not here: they are in the plugin of the route. See the
 [plugin reference](./plugin).
